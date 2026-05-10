@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Game of Life</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#111; color:#bbb; font:12px/1.4 'Segoe UI',sans-serif; overflow:hidden; }
+
+#toolbar {
+  position:fixed; top:0; left:0; right:0; height:40px;
+  background:#1c1c1c; border-bottom:1px solid #2a2a2a;
+  display:flex; align-items:center; gap:4px; padding:0 10px;
+  z-index:10; user-select:none;
+}
+button {
+  background:#252525; border:1px solid #3a3a3a; color:#aaa;
+  padding:4px 10px; border-radius:3px; font:12px 'Segoe UI',sans-serif; cursor:pointer;
+}
+button:hover { background:#2f2f2f; color:#ddd; border-color:#4a4a4a; }
+button.on { background:#1a2a1a; color:#7c7; border-color:#3a5a3a; }
+button.tool { background:#1a1e2a; color:#79a; border-color:#2a3a4a; }
+button.placing { background:#2a1f10; color:#ca8; border-color:#5a4020; }
+.div { width:1px; height:22px; background:#2a2a2a; margin:0 4px; flex-shrink:0; }
+label { color:#555; font-size:11px; }
+input[type=range] { width:70px; accent-color:#446; cursor:pointer; vertical-align:middle; }
+
+#canvas { display:block; position:fixed; top:40px; left:0; bottom:22px; right:120px; }
+
+#status {
+  position:fixed; bottom:0; left:0; right:0; height:22px;
+  background:#1c1c1c; border-top:1px solid #2a2a2a;
+  display:flex; align-items:center; gap:16px; padding:0 10px;
+  font-size:11px; color:#555;
+}
+#status span { color:#888; }
+
+#sidebar {
+  position:fixed; right:0; top:40px; bottom:22px;
+  width:120px; background:#181818; border-left:1px solid #242424;
+  padding:6px; overflow-y:auto;
+}
+.sh { font-size:10px; color:#444; text-transform:uppercase; letter-spacing:.08em; padding:6px 0 3px; }
+.pb {
+  display:block; width:100%; text-align:left;
+  background:#1e1e1e; border:1px solid #2a2a2a; color:#777;
+  padding:4px 7px; border-radius:2px; font:11px 'Segoe UI',sans-serif;
+  cursor:pointer; margin-bottom:2px;
+}
+.pb:hover { background:#262626; color:#aaa; border-color:#3a3a3a; }
+.pb.sel { background:#152015; color:#6b8; border-color:#2a4030; }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <button id="btn-play" onclick="togglePlay()">▶ Run</button>
+  <button onclick="stepOnce()">Step</button>
+  <div class="div"></div>
+  <button id="btn-draw" class="tool" onclick="setTool('draw')">Draw</button>
+  <button id="btn-erase" onclick="setTool('erase')">Erase</button>
+  <button id="btn-pan" onclick="setTool('pan')">Pan</button>
+  <div class="div"></div>
+  <label>Speed&nbsp;</label><input type="range" id="spd" min="1" max="30" value="10" oninput="setSpeed(+this.value)">
+  <div class="div"></div>
+  <button onclick="randomFill()">Random</button>
+  <button onclick="dosClear()" style="color:#966">Clear</button>
+  <div class="div"></div>
+  <button onclick="resetView()">Reset view</button>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<div id="sidebar">
+  <div class="sh">Still life</div>
+  <button class="pb" onclick="selPat('block')">Block</button>
+  <button class="pb" onclick="selPat('beehive')">Beehive</button>
+  <button class="pb" onclick="selPat('loaf')">Loaf</button>
+  <div class="sh">Oscillators</div>
+  <button class="pb" onclick="selPat('blinker')">Blinker</button>
+  <button class="pb" onclick="selPat('toad')">Toad</button>
+  <button class="pb" onclick="selPat('beacon')">Beacon</button>
+  <button class="pb" onclick="selPat('pulsar')">Pulsar</button>
+  <button class="pb" onclick="selPat('penta')">Pentadecathlon</button>
+  <div class="sh">Spaceships</div>
+  <button class="pb" onclick="selPat('glider')">Glider</button>
+  <button class="pb" onclick="selPat('lwss')">LWSS</button>
+  <button class="pb" onclick="selPat('mwss')">MWSS</button>
+  <div class="sh">Guns</div>
+  <button class="pb" onclick="selPat('gosper')">Gosper Gun</button>
+</div>
+
+<div id="status">
+  Gen: <span id="sg">0</span>
+  Pop: <span id="sp">0</span>
+  Zoom: <span id="sz">1.0x</span>
+  FPS: <span id="sf">0</span>
+  &nbsp;&nbsp;<span id="sm">Draw — scroll:zoom  right-drag:pan</span>
+</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+// --- Sizing ---
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth - 120;
+  H = canvas.height = window.innerHeight - 40 - 22;
+}
+
+function setCanvasSize() { resize(); }
+window.addEventListener('resize', () => { setCanvasSize(); schedDraw(); });
+setCanvasSize();
+
+// --- Fast cell store: Set of integers ---
+// encode x,y (range ±50000) as single int
+const OFF = 50000, STR = 100001;
+function enc(x, y) { return (x + OFF) * STR + (y + OFF); }
+function decX(k) { return Math.floor(k / STR) - OFF; }
+function decY(k) { return (k % STR) - OFF; }
+
+let cells = new Set();
+let gen = 0, pop = 0;
+
+// --- Camera ---
+let camX = 0, camY = 0, zoom = 14;
+const ZMIN = 1.5, ZMAX = 80;
+
+function scr(cx, cy) { return [cx * zoom + camX, cy * zoom + camY]; }
+function cell(sx, sy) { return [Math.floor((sx - camX) / zoom), Math.floor((sy - camY) / zoom)]; }
+
+// --- State ---
+let tool = 'draw';
+let running = false;
+let simDelay = 80;
+
+// Pattern placement
+let curPat = null; // name of selected pattern
+let placing = false;
+
+// Mouse
+let mdown = false, rdown = false;
+let lmx = 0, lmy = 0;
+let mgx = 0, mgy = 0; // mouse grid position
+let lpx = null, lpy = null; // last painted cell
+
+// --- Rendering ---
+let drawPending = false;
+function schedDraw() {
+  if (!drawPending) { drawPending = true; requestAnimationFrame(doDraw); }
+}
+
+let fpsN = 0, fpsT = performance.now(), fpsV = 0;
+
+function doDraw() {
+  drawPending = false;
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid lines — always draw, but skip when too dense
+  {
+    const x0 = Math.floor(-camX/zoom), x1 = Math.ceil((W-camX)/zoom);
+    const y0 = Math.floor(-camY/zoom), y1 = Math.ceil((H-camY)/zoom);
+    const linesX = x1 - x0, linesY = y1 - y0;
+    // Only draw individual grid lines when count is reasonable
+    if (linesX < 300 && linesY < 300) {
+      ctx.strokeStyle = zoom >= 9 ? '#1e1e1e' : zoom >= 4 ? '#181818' : '#151515';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = x0; x <= x1; x++) { const px = x*zoom+camX; ctx.moveTo(px+.5,0); ctx.lineTo(px+.5,H); }
+      for (let y = y0; y <= y1; y++) { const py = y*zoom+camY; ctx.moveTo(0,py+.5); ctx.lineTo(W,py+.5); }
+      ctx.stroke();
+    }
+    // Always draw origin axes
+    ctx.strokeStyle = '#2a2a2a';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    const ox = camX + 0.5, oy = camY + 0.5;
+    ctx.moveTo(ox, 0); ctx.lineTo(ox, H);
+    ctx.moveTo(0, oy); ctx.lineTo(W, oy);
+    ctx.stroke();
+  }
+
+  // Live cells
+  const pad = zoom >= 6 ? 1 : 0;
+  const cs = zoom - pad;
+  const x0c = Math.floor(-camX/zoom)-1, x1c = Math.ceil((W-camX)/zoom)+1;
+  const y0c = Math.floor(-camY/zoom)-1, y1c = Math.ceil((H-camY)/zoom)+1;
+
+  ctx.fillStyle = '#4c9';
+  for (const k of cells) {
+    const cx = decX(k), cy = decY(k);
+    if (cx < x0c || cx > x1c || cy < y0c || cy > y1c) continue;
+    const [sx,sy] = scr(cx,cy);
+    ctx.fillRect(sx+pad, sy+pad, cs, cs);
+  }
+
+  // Pattern ghost
+  if (placing && curPat && PATS[curPat]) {
+    const [ox,oy] = patOffset(curPat);
+    ctx.fillStyle = 'rgba(80,200,120,0.3)';
+    ctx.strokeStyle = 'rgba(80,200,120,0.65)';
+    ctx.lineWidth = 1;
+    for (const [dx,dy] of PATS[curPat]) {
+      const cx = mgx+dx-ox, cy = mgy+dy-oy;
+      const [sx,sy] = scr(cx,cy);
+      ctx.fillRect(sx+pad, sy+pad, cs, cs);
+      ctx.strokeRect(sx+pad+.5, sy+pad+.5, cs-1, cs-1);
+    }
+  }
+
+  // Hover highlight
+  if (zoom >= 3) {
+    const [sx,sy] = scr(mgx,mgy);
+    if (placing) {
+      ctx.strokeStyle = 'rgba(80,200,120,0.9)';
+    } else if (tool === 'erase') {
+      ctx.strokeStyle = 'rgba(200,80,80,0.8)';
+    } else if (tool === 'draw') {
+      ctx.strokeStyle = 'rgba(80,180,100,0.7)';
+    } else {
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    }
+    ctx.lineWidth = 1;
+    ctx.strokeRect(sx+.5, sy+.5, zoom-1, zoom-1);
+  }
+
+  // FPS + status
+  fpsN++;
+  const now = performance.now();
+  if (now - fpsT >= 600) {
+    fpsV = Math.round(fpsN/((now-fpsT)/1000));
+    fpsN = 0; fpsT = now;
+  }
+  document.getElementById('sg').textContent = gen;
+  document.getElementById('sp').textContent = pop;
+  document.getElementById('sz').textContent = (zoom/14).toFixed(2)+'x';
+  document.getElementById('sf').textContent = fpsV;
+}
+
+// --- Simulation ---
+function step() {
+  const cnt = new Map();
+  for (const k of cells) {
+    const cx = decX(k), cy = decY(k);
+    for (let dy=-1; dy<=1; dy++) for (let dx=-1; dx<=1; dx++) {
+      if (dx===0&&dy===0) continue;
+      const nk = enc(cx+dx,cy+dy);
+      cnt.set(nk,(cnt.get(nk)||0)+1);
+    }
+  }
+  const next = new Set();
+  for (const [k,c] of cnt) if (c===3||(c===2&&cells.has(k))) next.add(k);
+  cells = next; pop = cells.size; gen++;
+  schedDraw();
+}
+
+let looping = false;
+async function runLoop() {
+  looping = true;
+  while (running) {
+    const t0 = performance.now();
+    step();
+    const wait = simDelay - (performance.now()-t0);
+    if (wait > 0) await new Promise(r=>setTimeout(r,wait));
+  }
+  looping = false;
+}
+
+function togglePlay() {
+  running = !running;
+  const b = document.getElementById('btn-play');
+  b.textContent = running ? '⏸ Pause' : '▶ Run';
+  b.className = running ? 'on' : '';
+  if (running && !looping) runLoop();
+}
+
+function stepOnce() { if (running) togglePlay(); step(); }
+function setSpeed(v) { simDelay = Math.round(1000/v); }
+
+function dosClear() {
+  if (running) togglePlay();
+  cells = new Set(); gen = 0; pop = 0;
+  schedDraw();
+}
+
+function randomFill() {
+  const x0=Math.floor(-camX/zoom), x1=Math.ceil((W-camX)/zoom);
+  const y0=Math.floor(-camY/zoom), y1=Math.ceil((H-camY)/zoom);
+  for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++)
+    if (Math.random()<0.28) cells.add(enc(x,y));
+  pop = cells.size; schedDraw();
+}
+
+function resetView() { camX=W/2; camY=H/2; zoom=14; schedDraw(); }
+
+// --- Tool ---
+function setTool(t) {
+  tool = t;
+  cancelPlace();
+  ['draw','erase','pan'].forEach(n => {
+    document.getElementById('btn-'+n).className = n===t ? 'tool' : '';
+  });
+  canvas.style.cursor = t==='pan' ? 'grab' : 'crosshair';
+  updateStatus();
+}
+
+function updateStatus() {
+  const el = document.getElementById('sm');
+  if (placing) el.textContent = `Placing "${curPat}" — click to stamp, right-click or Esc to cancel`;
+  else if (tool==='draw') el.textContent = 'Draw — scroll:zoom  right-drag:pan  Esc:cancel place';
+  else if (tool==='erase') el.textContent = 'Erase — scroll:zoom  right-drag:pan';
+  else el.textContent = 'Pan — scroll:zoom  left/right-drag to pan';
+}
+
+// --- Patterns ---
+// All coordinates verified against LifeWiki canonical RLE data.
+const PATS = {
+  // Still life
+  block:   [[0,0],[1,0],[0,1],[1,1]],
+  beehive: [[1,0],[2,0],[0,1],[3,1],[1,2],[2,2]],
+  loaf:    [[1,0],[2,0],[0,1],[3,1],[1,2],[3,2],[2,3]],
+
+  // Oscillators
+  blinker: [[0,0],[1,0],[2,0]],
+  toad:    [[1,0],[2,0],[3,0],[0,1],[1,1],[2,1]],
+  beacon:  [[0,0],[1,0],[0,1],[1,1],[2,2],[3,2],[2,3],[3,3]],
+  pulsar:  [
+    [2,0],[3,0],[4,0],[8,0],[9,0],[10,0],
+    [0,2],[5,2],[7,2],[12,2],[0,3],[5,3],[7,3],[12,3],[0,4],[5,4],[7,4],[12,4],
+    [2,5],[3,5],[4,5],[8,5],[9,5],[10,5],
+    [2,7],[3,7],[4,7],[8,7],[9,7],[10,7],
+    [0,8],[5,8],[7,8],[12,8],[0,9],[5,9],[7,9],[12,9],[0,10],[5,10],[7,10],[12,10],
+    [2,12],[3,12],[4,12],[8,12],[9,12],[10,12]
+  ],
+  // Pentadecathlon: period-15 oscillator, simplest phase is row of 10
+  penta: [[0,0],[1,0],[2,0],[3,0],[4,0],[5,0],[6,0],[7,0],[8,0],[9,0]],
+
+  // Spaceships
+  glider: [[1,0],[2,1],[0,2],[1,2],[2,2]],
+  // LWSS: 5-wide, period 4, verified vs LifeWiki
+  lwss: [[1,0],[4,0],[0,1],[0,2],[4,2],[0,3],[1,3],[2,3],[3,3]],
+  // MWSS: RLE 3bo$bo3bo$o$o4bo$5o!
+  mwss: [[3,0],[1,1],[5,1],[0,2],[0,3],[5,3],[0,4],[1,4],[2,4],[3,4],[4,4]],
+
+  // Guns
+  // Gosper glider gun: verified against canonical RLE
+  // 24bo / 22bobo / 12b2o6b2o12b2o / 11bo3bo4b2o12b2o /
+  // 2o8bo5bo3b2o / 2o8bo3bob2o4bobo / 10bo5bo / 11bo3bo / 12b2o
+  gosper: [
+    [24,0],
+    [22,1],[24,1],
+    [12,2],[13,2],[20,2],[21,2],[34,2],[35,2],
+    [11,3],[15,3],[20,3],[21,3],[34,3],[35,3],
+    [0,4],[1,4],[10,4],[16,4],[20,4],[21,4],
+    [0,5],[1,5],[10,5],[14,5],[16,5],[17,5],[22,5],[24,5],
+    [10,6],[16,6],[24,6],
+    [11,7],[15,7],
+    [12,8],[13,8]
+  ]
+};
+
+function patOffset(name) {
+  const p = PATS[name]; if (!p) return [0,0];
+  let mx = 0, my = 0;
+  for (const [x,y] of p) { if (x>mx) mx=x; if (y>my) my=y; }
+  return [Math.floor(mx/2), Math.floor(my/2)];
+}
+
+// --- Pattern placement ---
+function selPat(name) {
+  curPat = name; placing = true;
+  document.querySelectorAll('.pb').forEach(b=>b.classList.remove('sel'));
+  event.target.classList.add('sel');
+  canvas.style.cursor = 'crosshair';
+  updateStatus(); schedDraw();
+}
+
+function stampPattern() {
+  if (!curPat || !PATS[curPat]) return;
+  const [ox,oy] = patOffset(curPat);
+  for (const [dx,dy] of PATS[curPat]) cells.add(enc(mgx+dx-ox, mgy+dy-oy));
+  pop = cells.size; schedDraw();
+  // Stay in placing mode so user can stamp again
+}
+
+function cancelPlace() {
+  placing = false; curPat = null;
+  document.querySelectorAll('.pb').forEach(b=>b.classList.remove('sel'));
+  updateStatus(); schedDraw();
+}
+
+// --- Mouse events ---
+function paintAt(gx, gy) {
+  if (gx===lpx && gy===lpy) return;
+  lpx=gx; lpy=gy;
+  const k = enc(gx,gy);
+  if (tool==='draw') cells.add(k); else cells.delete(k);
+  pop = cells.size; schedDraw();
+}
+
+function getCanvasMouse(e) {
+  const r = canvas.getBoundingClientRect();
+  return [e.clientX-r.left, e.clientY-r.top];
+}
+
+canvas.addEventListener('mousedown', e => {
+  e.preventDefault();
+  const [mx,my] = getCanvasMouse(e);
+  if (e.button===2) { rdown=true; lmx=e.clientX; lmy=e.clientY; canvas.style.cursor='grabbing'; return; }
+  if (e.button!==0) return;
+  mdown=true;
+  if (placing) { stampPattern(); return; }
+  lpx=null; lpy=null;
+  if (tool==='pan') { lmx=e.clientX; lmy=e.clientY; canvas.style.cursor='grabbing'; }
+  else paintAt(mgx,mgy);
+});
+
+canvas.addEventListener('mousemove', e => {
+  const [mx,my] = getCanvasMouse(e);
+  [mgx,mgy] = cell(mx,my);
+  if (rdown) {
+    camX+=e.clientX-lmx; camY+=e.clientY-lmy;
+    lmx=e.clientX; lmy=e.clientY;
+    schedDraw(); return;
+  }
+  if (mdown) {
+    if (tool==='pan' && !placing) {
+      camX+=e.clientX-lmx; camY+=e.clientY-lmy;
+      lmx=e.clientX; lmy=e.clientY;
+    } else if (!placing && tool!=='pan') {
+      paintAt(mgx,mgy);
+    }
+  }
+  schedDraw();
+});
+
+canvas.addEventListener('mouseup', e => {
+  if (e.button===2) {
+    rdown=false;
+    canvas.style.cursor = (placing||tool!=='pan') ? 'crosshair' : 'grab';
+    return;
+  }
+  mdown=false;
+  canvas.style.cursor = (placing||tool!=='pan') ? 'crosshair' : 'grab';
+});
+
+canvas.addEventListener('mouseleave', () => { mdown=false; schedDraw(); });
+canvas.addEventListener('contextmenu', e => { e.preventDefault(); if(placing) cancelPlace(); });
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const [mx,my] = getCanvasMouse(e);
+  const f = e.deltaY<0 ? 1.15 : 1/1.15;
+  const old = zoom;
+  zoom = Math.max(ZMIN, Math.min(ZMAX, zoom*f));
+  camX = mx-(mx-camX)*(zoom/old);
+  camY = my-(my-camY)*(zoom/old);
+  schedDraw();
+}, {passive:false});
+
+// --- Keyboard ---
+document.addEventListener('keydown', e => {
+  if (e.key==='Escape') { cancelPlace(); return; }
+  if (e.target!==document.body) return;
+  if (e.code==='Space') { e.preventDefault(); togglePlay(); }
+  if (e.code==='KeyD') setTool('draw');
+  if (e.code==='KeyE') setTool('erase');
+  if (e.code==='KeyP') setTool('pan');
+  if (e.code==='KeyR') randomFill();
+  if (e.code==='Period' && !running) stepOnce();
+  const P=32;
+  if (e.code==='ArrowLeft')  { camX+=P; schedDraw(); }
+  if (e.code==='ArrowRight') { camX-=P; schedDraw(); }
+  if (e.code==='ArrowUp')    { camY+=P; schedDraw(); }
+  if (e.code==='ArrowDown')  { camY-=P; schedDraw(); }
+});
+
+// --- Init ---
+setTool('draw');
+resetView();
+schedDraw();
+
+// Continuous loop only for render when running
+function animLoop() { if (running) schedDraw(); requestAnimationFrame(animLoop); }
+requestAnimationFrame(animLoop);
+</script>
+</body>
+</html>
